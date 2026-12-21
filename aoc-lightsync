@@ -1,0 +1,461 @@
+#!/usr/bin/python3 -I
+"""aoc-lightsync: make the AOC AGON AG276QZD2's back lights follow the screen.
+
+The monitor's Light FX controller speaks the standard HID LampArray protocol
+("Dynamic Lighting"): 47 lamps, any RGB colour, each with a known position.
+Each lamp gets the colour of the part of the screen nearest to it.
+Screen capture goes through the desktop's screen-sharing portal (GNOME Wayland).
+When it exits, the monitor's own light effect comes back.
+
+  aoc-lightsync                 open the window with the Start button
+  aoc-lightsync --no-window     start syncing straight away (first run asks which screen to share)
+  aoc-lightsync --single        all lamps one colour (average of the screen)
+  aoc-lightsync --color ff8000  set one fixed colour, Ctrl+C to stop
+  aoc-lightsync --forget-screen ask again which screen to share
+"""
+import argparse, fcntl, os, signal, struct, sys, time
+
+import numpy as np
+import usb.core, usb.util
+import gi
+gi.require_version("Gst", "1.0")
+from gi.repository import Gio, GLib, Gst
+
+# ---------------------------------------------------------------- LampArray device
+VID, PID, IFACE = 0x05F6, 0xAC37, 1
+
+
+class LampArray:
+    def __init__(self):
+        self.dev = usb.core.find(idVendor=VID, idProduct=PID)
+        if self.dev is None:
+            sys.exit("Light controller not found: is the monitor's USB cable plugged into the PC?")
+        self.reattach = self.dev.is_kernel_driver_active(IFACE)
+        if self.reattach:
+            self.dev.detach_kernel_driver(IFACE)
+        usb.util.claim_interface(self.dev, IFACE)
+        r = self._get(1, 23)
+        self.count, self.width, self.height, _d, _k, min_us = struct.unpack("<H5I", r[1:23])
+        self.min_interval = min_us / 1e6
+        pos = []
+        for lamp in range(self.count):
+            self._set(2, struct.pack("<H", lamp))
+            a = self._get(3, 29)
+            pos.append(struct.unpack("<3I", a[3:15])[:2])
+        self.pos = np.array(pos, dtype=np.float64)  # micrometres, x right, y down
+        self.last, self.last_t = None, 0.0
+        self._set(6, [0])  # take control from the monitor's own effects
+
+    def _get(self, rid, n):
+        return bytes(self.dev.ctrl_transfer(0xA1, 0x01, 0x0300 | rid, IFACE, n, timeout=1000))
+
+    def _set(self, rid, payload):
+        self.dev.ctrl_transfer(0x21, 0x09, 0x0300 | rid, IFACE, bytes([rid]) + bytes(payload), timeout=1000)
+
+    def fill(self, r, g, b):
+        self._set(5, struct.pack("<BHH4B", 0x01, 0, self.count - 1, r, g, b, 1))
+
+    def show(self, colours):
+        """colours: (count, 3) array of 0-255 values."""
+        c = colours.astype(np.uint8)
+        now = time.monotonic()
+        if self.last is not None and np.array_equal(c, self.last) and now - self.last_t < 1.0:
+            return
+        if now - self.last_t < self.min_interval:
+            return
+        self.last, self.last_t = c, now
+        for start in range(0, self.count, 8):
+            ids = list(range(start, min(start + 8, self.count)))
+            flags = 0x01 if ids[-1] == self.count - 1 else 0x00  # "update complete" on the last batch
+            idf = ids + [0] * (8 - len(ids))
+            rgbi = b"".join(bytes((*c[i], 1)) for i in ids) + b"\0" * 4 * (8 - len(ids))
+            self._set(4, struct.pack("<BB8H", len(ids), flags, *idf) + rgbi)
+
+    def close(self):
+        try:
+            self._set(6, [1])  # monitor's own effect back on
+        except usb.core.USBError:
+            pass
+        try:
+            usb.util.release_interface(self.dev, IFACE)
+            if self.reattach:
+                self.dev.attach_kernel_driver(IFACE)
+        except usb.core.USBError:
+            pass
+
+
+# ---------------------------------------------------------------- colours from a frame
+FW, FH = 96, 54  # size the screen is scaled down to
+
+
+class Zones:
+    """Gives each lamp a soft-weighted average of the screen around its position.
+
+    Lamp positions are stretched to fill the screen, so the leftmost lamp follows the
+    left edge of the screen, the top lamp the top, and so on.
+    """
+
+    def __init__(self, pos, single, smooth, saturation, brightness, reach=0.22):
+        self.smooth, self.sat, self.bright = smooth, saturation, brightness
+        n = len(pos)
+        if single:
+            w = np.ones((n, FH * FW))
+        else:
+            lo, hi = pos.min(0), pos.max(0)
+            norm = (pos - lo) / np.where(hi - lo > 0, hi - lo, 1)       # 0..1
+            gx, gy = np.meshgrid((np.arange(FW) + 0.5) / FW, (np.arange(FH) + 0.5) / FH)
+            dx = gx.ravel()[None, :] - norm[:, 0:1]
+            dy = (gy.ravel()[None, :] - norm[:, 1:2]) * (FH / FW)       # keep circles round
+            w = np.exp(-(dx ** 2 + dy ** 2) / (2 * reach ** 2))
+        self.w = w / w.sum(1, keepdims=True)
+        self.cur = np.zeros((n, 3))
+
+    def update(self, frame):
+        f = frame.reshape(-1, 3).astype(np.float32) / 255.0
+        mx, mn = f.max(1), f.min(1)
+        vivid = (mx - mn) * mx + 0.02                 # favour colourful pixels over grey
+        wv = self.w * vivid[None, :]
+        col = (wv @ f) / wv.sum(1, keepdims=True)      # colour per lamp
+        level = (self.w @ f).max(1)                    # how bright that part of the screen is
+        grey = col.mean(1, keepdims=True)
+        col = np.clip(grey + (col - grey) * self.sat, 0, None)
+        peak = col.max(1, keepdims=True)
+        v = np.where(level < 0.03, 0.0, np.minimum(1.0, 0.2 + level * 1.2))[:, None]
+        target = np.where(peak > 0, col / np.maximum(peak, 1e-6), 0) * v * 255 * self.bright
+        self.cur += (target - self.cur) * self.smooth
+        return self.cur.clip(0, 255).round()
+
+
+# ---------------------------------------------------------------- screen-sharing portal
+CONF_DIR = os.path.join(GLib.get_user_config_dir(), "aoc-lightsync")
+TOKEN_FILE = os.path.join(CONF_DIR, "restore-token")
+PORTAL = "org.freedesktop.portal.Desktop"
+PORTAL_PATH = "/org/freedesktop/portal/desktop"
+SC = "org.freedesktop.portal.ScreenCast"
+
+
+class Portal:
+    """Screen-cast session through xdg-desktop-portal. Calls on_stream(fd, node) once sharing
+    starts, on_end(message) if it is refused or the user stops sharing from the top bar."""
+
+    def __init__(self, on_stream, on_end):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.sender = self.bus.get_unique_name()[1:].replace(".", "_")
+        self.on_stream, self.on_end = on_stream, on_end
+        self.session, self.subs, self.n = None, [], 0
+
+    def _sub(self, iface, signal, path, cb):
+        s = self.bus.signal_subscribe(None, iface, signal, path, None, Gio.DBusSignalFlags.NONE, cb)
+        self.subs.append(s)
+        return s
+
+    def request(self, method, args, on_done):
+        self.n += 1
+        token = f"aoclightsync{os.getpid()}_{self.n}"
+        path = f"/org/freedesktop/portal/desktop/request/{self.sender}/{token}"
+
+        def on_response(_c, _s, _p, _i, _sig, params):
+            self.bus.signal_unsubscribe(sub)
+            self.subs.remove(sub)
+            code, results = params.unpack()
+            if code != 0:
+                self.on_end("Screen sharing was cancelled.")
+            else:
+                on_done(results)
+
+        sub = self._sub("org.freedesktop.portal.Request", "Response", path, on_response)
+        args[-1]["handle_token"] = GLib.Variant("s", token)
+        types = "(" + "".join(t for t, _ in args[:-1]) + "a{sv})"
+        values = tuple(v for _, v in args[:-1]) + (args[-1],)
+        self.bus.call_sync(PORTAL, PORTAL_PATH, SC, method, GLib.Variant(types, values),
+                           None, Gio.DBusCallFlags.NONE, -1, None)
+
+    def start(self):
+        def created(res):
+            self.session = res["session_handle"]
+            self._sub("org.freedesktop.portal.Session", "Closed", self.session,
+                      lambda *_: self.on_end("Screen sharing was stopped."))
+            opts = {"types": GLib.Variant("u", 1),           # monitors
+                    "multiple": GLib.Variant("b", False),
+                    "cursor_mode": GLib.Variant("u", 1),     # hide the cursor
+                    "persist_mode": GLib.Variant("u", 2)}    # remember the choice
+            if os.path.exists(TOKEN_FILE):
+                opts["restore_token"] = GLib.Variant("s", open(TOKEN_FILE).read().strip())
+            self.request("SelectSources", [("o", self.session), opts], selected)
+
+        def selected(_res):
+            self.request("Start", [("o", self.session), ("s", ""), {}], started)
+
+        def started(res):
+            if "restore_token" in res:
+                with open(TOKEN_FILE, "w") as f:
+                    f.write(res["restore_token"])
+            node = res["streams"][0][0]
+            ret, fds = self.bus.call_with_unix_fd_list_sync(
+                PORTAL, PORTAL_PATH, SC, "OpenPipeWireRemote",
+                GLib.Variant("(oa{sv})", (self.session, {})), None,
+                Gio.DBusCallFlags.NONE, -1, None, None)
+            self.on_stream(fds.get(ret.unpack()[0]), node)
+
+        self.request("CreateSession", [{"session_handle_token": GLib.Variant("s", f"aoclightsync{self.n}")}], created)
+
+    def close(self):
+        for s in self.subs:
+            self.bus.signal_unsubscribe(s)
+        self.subs = []
+        if self.session:
+            try:
+                self.bus.call_sync(PORTAL, self.session, "org.freedesktop.portal.Session", "Close",
+                                   None, None, Gio.DBusCallFlags.NONE, 2000, None)
+            except GLib.Error:
+                pass
+            self.session = None
+
+
+# ---------------------------------------------------------------- the sync itself
+class Syncer:
+    """Start/stop screen sync. on_change(running, message) reports state changes (main thread)."""
+
+    def __init__(self, opts, on_change=lambda running, msg: None):
+        self.o, self.on_change = opts, on_change
+        self.lamps = self.portal = self.pipe = None
+        self.running = False
+        self.n, self.t = 0, 0.0
+
+    def start(self):
+        if self.running:
+            return
+        try:
+            self.lamps = LampArray()
+        except (usb.core.USBError, SystemExit) as e:
+            self.lamps = None
+            self.on_change(False, str(e) or "Can't reach the light controller.")
+            return
+        self.zones = Zones(self.lamps.pos, self.o.single, self.o.smooth, self.o.saturation, self.o.brightness)
+        self.running = True
+        self.on_change(True, "Waiting for screen sharing…")
+        self.portal = Portal(self._on_stream, lambda msg: self.stop(msg))
+        try:
+            self.portal.start()
+        except GLib.Error as e:
+            self.stop(f"Screen sharing failed: {e.message}")
+
+    def stop(self, message="Stopped."):
+        if not self.running:
+            return
+        self.running = False
+        if self.pipe:
+            self.pipe.set_state(Gst.State.NULL)
+            self.pipe = None
+        if self.portal:
+            self.portal.close()
+            self.portal = None
+        if self.lamps:
+            self.lamps.close()
+            self.lamps = None
+        self.on_change(False, message)
+
+    def _on_stream(self, fd, node):
+        pipe = Gst.parse_launch(
+            f"pipewiresrc fd={fd} path={node} do-timestamp=true keepalive-time=500 ! "
+            f"videorate drop-only=true max-rate={min(self.o.fps, 50)} ! videoconvert ! videoscale ! "
+            f"video/x-raw,format=RGB,width={FW},height={FH} ! "
+            "appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false")
+        pipe.get_by_name("sink").connect("new-sample", self._on_sample)
+        bus = pipe.get_bus()
+        bus.add_signal_watch()
+
+        def on_msg(_b, m):
+            if m.type == Gst.MessageType.ERROR:
+                self.stop("Capture error: " + m.parse_error()[0].message)
+            elif m.type == Gst.MessageType.EOS:
+                self.stop("Screen sharing ended.")
+        bus.connect("message", on_msg)
+        pipe.set_state(Gst.State.PLAYING)
+        self.pipe = pipe
+        self.on_change(True, f"Syncing {self.lamps.count} lights with your screen.")
+
+    def _on_sample(self, sink):  # runs on GStreamer's thread
+        sample = sink.emit("pull-sample")
+        lamps = self.lamps
+        if sample is None or lamps is None or not self.running:
+            return Gst.FlowReturn.OK
+        buf, caps = sample.get_buffer(), sample.get_caps().get_structure(0)
+        w, h = caps.get_value("width"), caps.get_value("height")
+        ok, info = buf.map(Gst.MapFlags.READ)
+        if not ok:
+            return Gst.FlowReturn.OK
+        stride = len(info.data) // h
+        frame = np.frombuffer(info.data, np.uint8).reshape(h, stride)[:, :w * 3].reshape(h, w, 3).copy()
+        buf.unmap(info)
+        colours = self.zones.update(frame)
+        try:
+            lamps.show(colours)
+        except usb.core.USBError as e:
+            GLib.idle_add(lambda: self.stop(f"Lost the light controller ({e.strerror or e})."))
+            return Gst.FlowReturn.OK
+        if self.o.debug:
+            self.n += 1
+            now = time.monotonic()
+            if now - self.t >= 1:
+                avg = tuple(int(x) for x in frame.reshape(-1, 3).mean(0))
+                print(f"{self.n} fps  screen avg {avg}", flush=True)
+                self.n, self.t = 0, now
+        return Gst.FlowReturn.OK
+
+
+# ---------------------------------------------------------------- window
+def run_window(opts):
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gtk, Gdk
+
+    ICON = os.path.join(GLib.get_user_data_dir(), "icons/hicolor/scalable/apps/aoc-lightsync.svg")
+    if not os.path.exists(ICON):
+        ICON = os.path.join(os.path.dirname(os.path.realpath(__file__)), "aoc-lightsync.svg")
+
+    app = Adw.Application(application_id="io.github.aoc_lightsync")
+
+    def activate(app):
+        win = app.get_active_window()
+        if win:
+            win.present()
+            return
+        win = Adw.ApplicationWindow(application=app, title="AOC Light Sync",
+                                    default_width=360, default_height=460, resizable=False)
+        css = Gtk.CssProvider()
+        css.load_from_string(".big-button { min-width: 180px; min-height: 52px; font-size: 1.25em; }")
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14,
+                      margin_top=12, margin_bottom=32, margin_start=32, margin_end=32,
+                      valign=Gtk.Align.CENTER, vexpand=True)
+        pic = Gtk.Image.new_from_file(ICON)
+        pic.set_pixel_size(128)
+        title = Gtk.Label(label="AOC Light Sync", css_classes=["title-1"])
+        status = Gtk.Label(label="Your monitor's back lights follow the screen.",
+                           css_classes=["dim-label"], wrap=True, justify=Gtk.Justification.CENTER)
+        button = Gtk.Button(label="Start", halign=Gtk.Align.CENTER, margin_top=12,
+                            css_classes=["pill", "suggested-action", "big-button"])
+        single = Adw.SwitchRow(title="One colour for all lights")
+        single.set_active(opts.single)
+        group = Adw.PreferencesGroup(margin_top=12)
+        group.add(single)
+        for wdg in (pic, title, status, button, group):
+            box.append(wdg)
+
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(Adw.HeaderBar(show_title=False))
+        toolbar.set_content(box)
+        win.set_content(toolbar)
+
+        def on_change(running, msg):
+            status.set_label(msg)
+            button.set_label("Stop" if running else "Start")
+            button.set_css_classes(["pill", "big-button", "destructive-action" if running else "suggested-action"])
+            single.set_sensitive(not running)
+
+        syncer = Syncer(opts, on_change)
+
+        def on_click(_b):
+            if syncer.running:
+                syncer.stop()
+            else:
+                opts.single = single.get_active()
+                syncer.start()
+        button.connect("clicked", on_click)
+
+        def on_close(_w):
+            syncer.stop()
+            return False
+        win.connect("close-request", on_close)
+        win.present()
+
+        shot = os.environ.get("AOC_LIGHTSYNC_SNAPSHOT")  # for testing: save the window as PNG and quit
+        if shot:
+            def save():
+                paintable = Gtk.WidgetPaintable.new(win)
+                w, h = win.get_width(), win.get_height()
+                snap = Gtk.Snapshot()
+                paintable.snapshot(snap, w, h)
+                node = snap.to_node()
+                tex = win.get_native().get_renderer().render_texture(node, None)
+                tex.save_to_png(shot)
+                app.quit()
+                return False
+            GLib.timeout_add(1200, save)
+
+    app.connect("activate", activate)
+    return app.run([sys.argv[0]])
+
+
+# ---------------------------------------------------------------- command line
+def main():
+    ap = argparse.ArgumentParser(description="Make the AOC AGON's back lights follow the screen.")
+    ap.add_argument("--fps", type=int, default=30, help="updates per second, max 50 (default 30)")
+    ap.add_argument("--smooth", type=float, default=0.3, help="0.05 = very smooth, 1 = instant (default 0.3)")
+    ap.add_argument("--saturation", type=float, default=1.4, help="colour boost (default 1.4)")
+    ap.add_argument("--brightness", type=float, default=1.0, help="0-1 (default 1)")
+    ap.add_argument("--single", action="store_true", help="all lamps one colour instead of zones")
+    ap.add_argument("--color", help="set one fixed colour, e.g. ff8000, until Ctrl+C")
+    ap.add_argument("--no-window", action="store_true", help="start syncing straight away, no window")
+    ap.add_argument("--debug", action="store_true", help="print frame rate every second")
+    ap.add_argument("--forget-screen", action="store_true", help="ask again which screen to share")
+    o = ap.parse_args()
+
+    os.makedirs(CONF_DIR, exist_ok=True)
+    if o.forget_screen and os.path.exists(TOKEN_FILE):
+        os.remove(TOKEN_FILE)
+    lock = open(os.path.join(CONF_DIR, "lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if not (o.no_window or o.color):
+            # a window is already open: let GApplication bring it to the front
+            gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1")
+            from gi.repository import Adw
+            Adw.Application(application_id="io.github.aoc_lightsync").run([sys.argv[0]])
+            return
+        sys.exit("aoc-lightsync is already running.")
+
+    Gst.init(None)
+    if not (o.no_window or o.color):
+        sys.exit(run_window(o))
+
+    loop = GLib.MainLoop()
+    try:
+        gi.require_version("GLibUnix", "2.0")
+        from gi.repository import GLibUnix
+        add_signal = GLibUnix.signal_add
+    except (ValueError, ImportError):
+        add_signal = GLib.unix_signal_add
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        add_signal(GLib.PRIORITY_DEFAULT, s, lambda *_: (loop.quit(), False)[1])
+
+    if o.color:
+        lamps = LampArray()
+        c = bytes.fromhex(o.color.lstrip("#"))
+        lamps.fill(*c)
+        print(f"Lights set to #{c.hex()}. Ctrl+C to stop.")
+        try:
+            loop.run()
+        finally:
+            lamps.close()
+        return
+
+    def on_change(running, msg):
+        print(msg, flush=True)
+        if not running:
+            loop.quit()
+    syncer = Syncer(o, on_change)
+    syncer.start()
+    try:
+        if syncer.running:
+            loop.run()
+    finally:
+        syncer.stop()
+
+
+if __name__ == "__main__":
+    main()

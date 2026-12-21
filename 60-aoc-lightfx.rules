@@ -1,0 +1,2 @@
+# Let the logged-in user control the AOC AGON AG276QZD2 Light FX controller (no root needed).
+SUBSYSTEM=="usb", ATTRS{idVendor}=="05f6", ATTRS{idProduct}=="ac37", TAG+="uaccess"
